@@ -1,0 +1,826 @@
+# System design in containers: a small shop's back end with a load balancer, two copies of
+# a web service, a slow database, a cache and a queue, and a load generator to measure it.
+#
+# Six services. lb is nginx sharing requests between app1 and app2 in turn (round robin).
+# Each copy answers one request at a time and says which copy answered. db is a database
+# made slow on purpose: every read waits 100 ms. cache is Valkey, used for cache-aside reads
+# with a time to live (TTL) and as the queue. worker sends each order's receipt from the
+# queue, and holds load.py, the load generator, and ctl.py, the switches.
+#
+# The terminal beside the lab has curl, so curl http://lb/item/3 asks for an item. It
+# reaches the lab's Python with docker exec, for example
+#   docker exec worker python3 load.py
+#   docker exec worker python3 load.py --to http://app1:8000
+#   docker exec worker python3 ctl.py cache on
+# and docker stop app2 and docker start app2 take a copy away and bring it back.
+#
+# Hand in three load.py runs (one copy, two copies, one copy stopped) and one with the cache
+# on, with a sentence on what each change did to requests a second and to p95 latency.
+#
+# Your copy is the only thing in this lab, and it has no way out to the internet. Nothing is
+# saved: copy your work out before you stop the lab.
+
+services:
+  lb:
+    image: nginx:1.27.5-alpine
+    # Round robin over the two copies. resolve looks each name up again every two seconds,
+    # so a stopped copy leaves the rotation and a started one comes back. A copy that does
+    # not answer within a second is skipped, the request goes to the other, and that copy is
+    # left out for five seconds. Two worker processes are plenty for one lab.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        cat > /etc/nginx/conf.d/default.conf <<'CONF'
+        resolver 127.0.0.11 valid=2s ipv6=off;
+        upstream shop {
+          zone shop 64k;
+          server app1:8000 resolve max_fails=1 fail_timeout=5s;
+          server app2:8000 resolve max_fails=1 fail_timeout=5s;
+        }
+        server {
+          listen 80;
+          access_log off;
+          location = /lb-health { return 200 "ok\n"; }
+          location / {
+            proxy_pass http://shop;
+            proxy_connect_timeout 1s;
+            proxy_next_upstream error timeout;
+          }
+        }
+        CONF
+        sed -i 's/^worker_processes .*/worker_processes 2;/' /etc/nginx/nginx.conf
+        exec nginx -g "daemon off;"
+    depends_on:
+      app1:
+        condition: service_healthy
+      app2:
+        condition: service_healthy
+    expose: ["80"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs -o /dev/null http://127.0.0.1/lb-health"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 32M
+    labels:
+      lab.title: The load balancer
+      lab.open: "80"
+
+  app1:
+    image: python:3.12.15-alpine
+    user: "65532:65532"
+    working_dir: /tmp
+    environment:
+      COPY: app1
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    entrypoint:
+      - sh
+      - -c
+      - |
+        cd /tmp
+        [ -f valkey.py ] || cat > valkey.py <<'PY'
+        """A very small Valkey client, enough of its protocol (RESP) for this lab, and the lab's
+        switches, which are kept in the cache so that both copies of the app read the same ones."""
+        import socket
+
+        SETTINGS = {"cache": "off", "ttl": "30", "invalidate": "off", "queue": "off"}
+        BULK = b"\x24"  # the dollar sign that starts a string in RESP, written so compose leaves it alone
+
+
+        class Valkey:
+            def __init__(self, host="cache", port=6379):
+                self.address, self.sock, self.file = (host, port), None, None
+
+            def close(self):
+                if self.file:
+                    self.file.close()
+                    self.sock.close()
+                self.file = None
+
+            def call(self, *words):
+                """Sends one command, such as call("SET", "key", "value"), and returns the reply."""
+                data = b"*%d\r\n" % len(words)
+                for word in words:
+                    word = str(word).encode()
+                    data += BULK + b"%d\r\n%s\r\n" % (len(word), word)
+                for attempt in (1, 2):
+                    try:
+                        if self.file is None:
+                            self.sock = socket.create_connection(self.address, timeout=5)
+                            self.sock.settimeout(None)
+                            self.file = self.sock.makefile("rb")
+                        self.sock.sendall(data)
+                        return self.reply()
+                    except OSError:
+                        self.close()
+                        if attempt == 2:
+                            raise
+
+            def reply(self):
+                line = self.file.readline()
+                if not line:
+                    raise ConnectionError("the cache closed the connection")
+                kind, rest = line[:1], line[1:-2].decode()
+                if kind == b"+":
+                    return rest
+                if kind == b"-":
+                    raise RuntimeError(rest)
+                if kind == b":":
+                    return int(rest)
+                if kind == BULK:
+                    return None if rest == "-1" else self.file.read(int(rest) + 2)[:-2].decode()
+                if kind == b"*":
+                    return None if rest == "-1" else [self.reply() for _ in range(int(rest))]
+                raise ConnectionError("a reply this client cannot read")
+
+
+        def settings(store):
+            """Every switch, as the cache holds it, or as the lab started when it holds none."""
+            values = store.call("MGET", *["setting:" + name for name in SETTINGS])
+            return {name: value or SETTINGS[name] for name, value in zip(SETTINGS, values)}
+        PY
+        [ -f app.py ] || cat > app.py <<'PY'
+        """One copy of the shop's web service. Two copies run, app1 and app2, behind the load balancer
+        lb, and every answer says which copy gave it.
+
+        A copy answers one request at a time, like a single worker process, and every request costs it
+        20 ms of its own work. An item from the database takes another 100 ms, so one copy answers
+        about eight items a second.
+
+            GET  /item/<id>              an item: from the cache when the cache is on, else the database
+            PUT  /item/<id>?price=<p>    changes the item's price in the database
+            POST /order/<id>             an order: its receipt is sent now, or queued for the worker
+
+        The switches are in the cache, so both copies read the same ones: python3 ctl.py in worker.
+        """
+        import json
+        import os
+        import signal
+        import sys
+        import time
+        import urllib.error
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from urllib.parse import urlparse
+
+        import valkey
+
+        COPY = os.environ.get("COPY", "app")
+        DATABASE = "http://db:8000"
+        WORK_SECONDS = 0.02
+        RECEIPT_SECONDS = 0.5
+        store = valkey.Valkey()
+
+
+        def database(method, path):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(DATABASE + path, method=method), timeout=10) as answer:
+                    return answer.status, json.load(answer)
+            except urllib.error.HTTPError as refused:
+                return refused.code, json.load(refused)
+
+
+        class Shop(BaseHTTPRequestHandler):
+            def answer(self, status, body):
+                data = (json.dumps(dict(body, copy=COPY)) + "\n").encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Copy", COPY)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def target(self, kind):
+                parts = urlparse(self.path).path.strip("/").split("/")
+                if len(parts) == 2 and parts[0] == kind and parts[1].isdigit():
+                    return parts[1]
+                return None
+
+            def do_GET(self):
+                if self.path in ("/", "/health"):
+                    return self.answer(200, {"shop": "open", "try": "/item/1 to /item/20"})
+                number = self.target("item")
+                if number is None:
+                    return self.answer(404, {"try": "/item/1 to /item/20"})
+                time.sleep(WORK_SECONDS)
+                on = valkey.settings(store)
+                key = "cache:item:" + number
+                if on["cache"] == "on":
+                    kept = store.call("GET", key)
+                    if kept:
+                        return self.answer(200, dict(json.loads(kept), source="cache"))
+                status, item = database("GET", "/item/" + number)
+                if status == 200 and on["cache"] == "on":
+                    store.call("SET", key, json.dumps(item), "EX", on["ttl"])
+                self.answer(status, dict(item, source="database") if status == 200 else item)
+
+            def do_PUT(self):
+                number = self.target("item")
+                if number is None:
+                    return self.answer(404, {"try": "PUT /item/<id>?price=<pence>"})
+                time.sleep(WORK_SECONDS)
+                status, item = database("PUT", self.path)
+                if status == 200 and valkey.settings(store)["invalidate"] == "on":
+                    store.call("DEL", "cache:item:" + number)
+                self.answer(status, item)
+
+            def do_POST(self):
+                number = self.target("order")
+                if number is None:
+                    return self.answer(404, {"try": "POST /order/<id>"})
+                time.sleep(WORK_SECONDS)
+                order = {"order": store.call("INCR", "orders"), "item": int(number)}
+                if valkey.settings(store)["queue"] == "on":
+                    store.call("LPUSH", "receipts", json.dumps(order))
+                    return self.answer(200, dict(order, receipt="queued"))
+                time.sleep(RECEIPT_SECONDS)  # sending the receipt now, while the customer waits
+                self.answer(200, dict(order, receipt="sent"))
+
+            def log_message(self, *args):
+                pass
+
+
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so docker stop app2 stops it at once
+        HTTPServer.request_queue_size = 64
+        HTTPServer(("", 8000), Shop).serve_forever()
+        PY
+        exec python3 app.py
+    expose: ["8000"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    labels:
+      lab.title: The shop, copy 1
+
+  app2:
+    image: python:3.12.15-alpine
+    user: "65532:65532"
+    working_dir: /tmp
+    environment:
+      COPY: app2
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    entrypoint:
+      - sh
+      - -c
+      - |
+        cd /tmp
+        [ -f valkey.py ] || cat > valkey.py <<'PY'
+        """A very small Valkey client, enough of its protocol (RESP) for this lab, and the lab's
+        switches, which are kept in the cache so that both copies of the app read the same ones."""
+        import socket
+
+        SETTINGS = {"cache": "off", "ttl": "30", "invalidate": "off", "queue": "off"}
+        BULK = b"\x24"  # the dollar sign that starts a string in RESP, written so compose leaves it alone
+
+
+        class Valkey:
+            def __init__(self, host="cache", port=6379):
+                self.address, self.sock, self.file = (host, port), None, None
+
+            def close(self):
+                if self.file:
+                    self.file.close()
+                    self.sock.close()
+                self.file = None
+
+            def call(self, *words):
+                """Sends one command, such as call("SET", "key", "value"), and returns the reply."""
+                data = b"*%d\r\n" % len(words)
+                for word in words:
+                    word = str(word).encode()
+                    data += BULK + b"%d\r\n%s\r\n" % (len(word), word)
+                for attempt in (1, 2):
+                    try:
+                        if self.file is None:
+                            self.sock = socket.create_connection(self.address, timeout=5)
+                            self.sock.settimeout(None)
+                            self.file = self.sock.makefile("rb")
+                        self.sock.sendall(data)
+                        return self.reply()
+                    except OSError:
+                        self.close()
+                        if attempt == 2:
+                            raise
+
+            def reply(self):
+                line = self.file.readline()
+                if not line:
+                    raise ConnectionError("the cache closed the connection")
+                kind, rest = line[:1], line[1:-2].decode()
+                if kind == b"+":
+                    return rest
+                if kind == b"-":
+                    raise RuntimeError(rest)
+                if kind == b":":
+                    return int(rest)
+                if kind == BULK:
+                    return None if rest == "-1" else self.file.read(int(rest) + 2)[:-2].decode()
+                if kind == b"*":
+                    return None if rest == "-1" else [self.reply() for _ in range(int(rest))]
+                raise ConnectionError("a reply this client cannot read")
+
+
+        def settings(store):
+            """Every switch, as the cache holds it, or as the lab started when it holds none."""
+            values = store.call("MGET", *["setting:" + name for name in SETTINGS])
+            return {name: value or SETTINGS[name] for name, value in zip(SETTINGS, values)}
+        PY
+        [ -f app.py ] || cat > app.py <<'PY'
+        """One copy of the shop's web service. Two copies run, app1 and app2, behind the load balancer
+        lb, and every answer says which copy gave it.
+
+        A copy answers one request at a time, like a single worker process, and every request costs it
+        20 ms of its own work. An item from the database takes another 100 ms, so one copy answers
+        about eight items a second.
+
+            GET  /item/<id>              an item: from the cache when the cache is on, else the database
+            PUT  /item/<id>?price=<p>    changes the item's price in the database
+            POST /order/<id>             an order: its receipt is sent now, or queued for the worker
+
+        The switches are in the cache, so both copies read the same ones: python3 ctl.py in worker.
+        """
+        import json
+        import os
+        import signal
+        import sys
+        import time
+        import urllib.error
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from urllib.parse import urlparse
+
+        import valkey
+
+        COPY = os.environ.get("COPY", "app")
+        DATABASE = "http://db:8000"
+        WORK_SECONDS = 0.02
+        RECEIPT_SECONDS = 0.5
+        store = valkey.Valkey()
+
+
+        def database(method, path):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(DATABASE + path, method=method), timeout=10) as answer:
+                    return answer.status, json.load(answer)
+            except urllib.error.HTTPError as refused:
+                return refused.code, json.load(refused)
+
+
+        class Shop(BaseHTTPRequestHandler):
+            def answer(self, status, body):
+                data = (json.dumps(dict(body, copy=COPY)) + "\n").encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Copy", COPY)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def target(self, kind):
+                parts = urlparse(self.path).path.strip("/").split("/")
+                if len(parts) == 2 and parts[0] == kind and parts[1].isdigit():
+                    return parts[1]
+                return None
+
+            def do_GET(self):
+                if self.path in ("/", "/health"):
+                    return self.answer(200, {"shop": "open", "try": "/item/1 to /item/20"})
+                number = self.target("item")
+                if number is None:
+                    return self.answer(404, {"try": "/item/1 to /item/20"})
+                time.sleep(WORK_SECONDS)
+                on = valkey.settings(store)
+                key = "cache:item:" + number
+                if on["cache"] == "on":
+                    kept = store.call("GET", key)
+                    if kept:
+                        return self.answer(200, dict(json.loads(kept), source="cache"))
+                status, item = database("GET", "/item/" + number)
+                if status == 200 and on["cache"] == "on":
+                    store.call("SET", key, json.dumps(item), "EX", on["ttl"])
+                self.answer(status, dict(item, source="database") if status == 200 else item)
+
+            def do_PUT(self):
+                number = self.target("item")
+                if number is None:
+                    return self.answer(404, {"try": "PUT /item/<id>?price=<pence>"})
+                time.sleep(WORK_SECONDS)
+                status, item = database("PUT", self.path)
+                if status == 200 and valkey.settings(store)["invalidate"] == "on":
+                    store.call("DEL", "cache:item:" + number)
+                self.answer(status, item)
+
+            def do_POST(self):
+                number = self.target("order")
+                if number is None:
+                    return self.answer(404, {"try": "POST /order/<id>"})
+                time.sleep(WORK_SECONDS)
+                order = {"order": store.call("INCR", "orders"), "item": int(number)}
+                if valkey.settings(store)["queue"] == "on":
+                    store.call("LPUSH", "receipts", json.dumps(order))
+                    return self.answer(200, dict(order, receipt="queued"))
+                time.sleep(RECEIPT_SECONDS)  # sending the receipt now, while the customer waits
+                self.answer(200, dict(order, receipt="sent"))
+
+            def log_message(self, *args):
+                pass
+
+
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so docker stop app2 stops it at once
+        HTTPServer.request_queue_size = 64
+        HTTPServer(("", 8000), Shop).serve_forever()
+        PY
+        exec python3 app.py
+    expose: ["8000"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    labels:
+      lab.title: The shop, copy 2
+
+  db:
+    image: python:3.12.15-alpine
+    user: "65532:65532"
+    working_dir: /tmp
+    environment:
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    entrypoint:
+      - sh
+      - -c
+      - |
+        cd /tmp
+        [ -f db.py ] || cat > db.py <<'PY'
+        """The shop's database, slow on purpose: every read waits 100 ms, standing in for a slow
+        query, so that you can see what a cache saves. Like a real database server it answers many
+        requests at once, and it counts the reads and writes it has answered.
+
+            GET /item/<id>             one item, after 100 ms
+            PUT /item/<id>?price=<p>   changes an item's price, in pence
+            GET /stats                 how many reads and writes it has answered
+        """
+        import json
+        import signal
+        import sys
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlparse
+
+        READ_SECONDS = 0.1
+        NAMES = ["pencil", "ruler", "rubber", "notebook", "glue stick", "scissors", "calculator",
+                 "protractor", "compass", "highlighter", "stapler", "folder", "sticky notes", "sharpener",
+                 "set square", "graph paper", "marker", "index cards", "paper clips", "pen"]
+        ITEMS = {n: {"id": n, "name": name, "price": 40 + 15 * n} for n, name in enumerate(NAMES, 1)}
+        COUNTS = {"reads": 0, "writes": 0}
+        LOCK = threading.Lock()
+
+
+        class Database(BaseHTTPRequestHandler):
+            def answer(self, status, body):
+                data = (json.dumps(body) + "\n").encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def item(self):
+                parts = urlparse(self.path).path.strip("/").split("/")
+                if len(parts) == 2 and parts[0] == "item" and parts[1].isdigit():
+                    return ITEMS.get(int(parts[1]))
+                return None
+
+            def do_GET(self):
+                if self.path in ("/stats", "/health"):
+                    with LOCK:
+                        return self.answer(200, dict(COUNTS))
+                item = self.item()
+                if item is None:
+                    return self.answer(404, {"error": "no such item"})
+                time.sleep(READ_SECONDS)
+                with LOCK:
+                    COUNTS["reads"] += 1
+                    item = dict(item)
+                self.answer(200, item)
+
+            def do_PUT(self):
+                item = self.item()
+                price = parse_qs(urlparse(self.path).query).get("price", [""])[0]
+                if item is None or not price.isdigit():
+                    return self.answer(400, {"error": "PUT /item/<id>?price=<pence>"})
+                with LOCK:
+                    item["price"] = int(price)
+                    COUNTS["writes"] += 1
+                    item = dict(item)
+                self.answer(200, item)
+
+            def log_message(self, *args):
+                pass
+
+
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so docker stop db stops it at once
+        ThreadingHTTPServer.request_queue_size = 64
+        ThreadingHTTPServer(("", 8000), Database).serve_forever()
+        PY
+        exec python3 db.py
+    expose: ["8000"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    labels:
+      lab.title: The slow database
+
+  cache:
+    image: valkey/valkey:8.1.10-alpine
+    user: "999"
+    # Nothing is saved to disk. 32 MB at most, and when it is full only keys with a TTL (the
+    # cached items) are evicted, never the switches or the queue.
+    command: ["valkey-server", "--save", "", "--appendonly", "no", "--protected-mode", "no", "--maxmemory", "32mb", "--maxmemory-policy", "volatile-lru"]
+    expose: ["6379"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    labels:
+      lab.title: Valkey, the cache and the queue
+
+  worker:
+    image: python:3.12.15-alpine
+    user: "65532:65532"
+    working_dir: /tmp
+    environment:
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      cache:
+        condition: service_healthy
+    entrypoint:
+      - sh
+      - -c
+      - |
+        cd /tmp
+        [ -f valkey.py ] || cat > valkey.py <<'PY'
+        """A very small Valkey client, enough of its protocol (RESP) for this lab, and the lab's
+        switches, which are kept in the cache so that both copies of the app read the same ones."""
+        import socket
+
+        SETTINGS = {"cache": "off", "ttl": "30", "invalidate": "off", "queue": "off"}
+        BULK = b"\x24"  # the dollar sign that starts a string in RESP, written so compose leaves it alone
+
+
+        class Valkey:
+            def __init__(self, host="cache", port=6379):
+                self.address, self.sock, self.file = (host, port), None, None
+
+            def close(self):
+                if self.file:
+                    self.file.close()
+                    self.sock.close()
+                self.file = None
+
+            def call(self, *words):
+                """Sends one command, such as call("SET", "key", "value"), and returns the reply."""
+                data = b"*%d\r\n" % len(words)
+                for word in words:
+                    word = str(word).encode()
+                    data += BULK + b"%d\r\n%s\r\n" % (len(word), word)
+                for attempt in (1, 2):
+                    try:
+                        if self.file is None:
+                            self.sock = socket.create_connection(self.address, timeout=5)
+                            self.sock.settimeout(None)
+                            self.file = self.sock.makefile("rb")
+                        self.sock.sendall(data)
+                        return self.reply()
+                    except OSError:
+                        self.close()
+                        if attempt == 2:
+                            raise
+
+            def reply(self):
+                line = self.file.readline()
+                if not line:
+                    raise ConnectionError("the cache closed the connection")
+                kind, rest = line[:1], line[1:-2].decode()
+                if kind == b"+":
+                    return rest
+                if kind == b"-":
+                    raise RuntimeError(rest)
+                if kind == b":":
+                    return int(rest)
+                if kind == BULK:
+                    return None if rest == "-1" else self.file.read(int(rest) + 2)[:-2].decode()
+                if kind == b"*":
+                    return None if rest == "-1" else [self.reply() for _ in range(int(rest))]
+                raise ConnectionError("a reply this client cannot read")
+
+
+        def settings(store):
+            """Every switch, as the cache holds it, or as the lab started when it holds none."""
+            values = store.call("MGET", *["setting:" + name for name in SETTINGS])
+            return {name: value or SETTINGS[name] for name, value in zip(SETTINGS, values)}
+        PY
+        [ -f worker.py ] || cat > worker.py <<'PY'
+        """The worker: takes each order's receipt off the queue in the cache and sends it. Sending is
+        pretend: it waits 500 ms, as an email service might, and prints a line that docker logs
+        worker shows. Nothing leaves the lab."""
+        import json
+        import signal
+        import sys
+        import time
+
+        import valkey
+
+        RECEIPT_SECONDS = 0.5
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so docker stop worker stops it at once
+        queue = valkey.Valkey()
+        print("worker: waiting for receipts on the queue", flush=True)
+        while True:
+            try:
+                _, job = queue.call("BRPOP", "receipts", 0)
+            except OSError:
+                time.sleep(1)
+                continue
+            order = json.loads(job)
+            time.sleep(RECEIPT_SECONDS)
+            print("worker: sent the receipt for order", order["order"], "with",
+                  queue.call("LLEN", "receipts"), "left on the queue", flush=True)
+        PY
+        [ -f ctl.py ] || cat > ctl.py <<'PY'
+        """The lab's switches, kept in the cache so that both copies of the app read the same ones.
+
+            python3 ctl.py                 shows every switch
+            python3 ctl.py cache on        cache-aside: an item is read from the cache, or from the
+                                           database and then kept in the cache
+            python3 ctl.py ttl 10          how many seconds an item stays in the cache
+            python3 ctl.py invalidate on   a price change also deletes the item from the cache
+            python3 ctl.py queue on        an order's receipt goes on the queue for the worker
+            python3 ctl.py reset           every switch as the lab started, and the cache emptied
+        """
+        import sys
+
+        import valkey
+
+        store = valkey.Valkey()
+        args = sys.argv[1:]
+        if args == ["reset"]:
+            for key in ["setting:" + name for name in valkey.SETTINGS] + store.call("KEYS", "cache:*"):
+                store.call("DEL", key)
+        elif len(args) == 2 and args[0] in valkey.SETTINGS:
+            name, value = args
+            if name == "ttl" and not (value.isdigit() and 1 <= int(value) <= 3600):
+                sys.exit("ttl is a number of seconds from 1 to 3600")
+            if name != "ttl" and value not in ("on", "off"):
+                sys.exit(name + " is on or off")
+            store.call("SET", "setting:" + name, value)
+        elif args:
+            sys.exit(__doc__.strip())
+        print("   ".join(name + ": " + value for name, value in valkey.settings(store).items()))
+        PY
+        [ -f load.py ] || cat > load.py <<'PY'
+        """A small load generator: sends requests from several threads at once, then prints how many
+        were answered a second, how long they took, which copy answered and how many failed.
+
+            python3 load.py                          80 item requests, 4 at a time, through lb
+            python3 load.py --to http://app1:8000    the same, straight to one copy
+            python3 load.py --orders                 POST /order/<id> instead of GET /item/<id>
+            python3 load.py --requests 200 --at-once 8
+
+        Request n asks for item (n mod 20) + 1, so every run asks for the same items in the same order.
+        """
+        import argparse
+        import json
+        import math
+        import threading
+        import time
+        import urllib.error
+        import urllib.request
+        from collections import Counter
+
+        parser = argparse.ArgumentParser(description="Load for the shop: requests a second, latency and errors.")
+        parser.add_argument("--to", default="http://lb", help="where to send them (default http://lb)")
+        parser.add_argument("--requests", type=int, default=80, help="how many (default 80, at most 2000)")
+        parser.add_argument("--at-once", type=int, default=4, help="how many at the same time (default 4, at most 32)")
+        parser.add_argument("--orders", action="store_true", help="place orders instead of reading items")
+        args = parser.parse_args()
+        if not (1 <= args.requests <= 2000 and 1 <= args.at_once <= 32):
+            parser.error("--requests is 1 to 2000 and --at-once is 1 to 32")
+        PATH = "/order/" if args.orders else "/item/"
+        numbers, lock = iter(range(args.requests)), threading.Lock()
+        took, copies, errors = [], Counter(), Counter()
+
+
+        def database_reads():
+            try:
+                with urllib.request.urlopen("http://db:8000/stats", timeout=5) as answer:
+                    return json.load(answer)["reads"]
+            except OSError:
+                return None
+
+
+        def one(n):
+            request = urllib.request.Request(args.to + PATH + str(n % 20 + 1), method="POST" if args.orders else "GET",
+                                             data=b"" if args.orders else None)
+            start, copy, error = time.perf_counter(), None, None
+            try:
+                with urllib.request.urlopen(request, timeout=10) as answer:
+                    answer.read()
+                    copy = answer.headers.get("X-Copy", "?")
+            except urllib.error.HTTPError as failed:
+                error = "HTTP " + str(failed.code)
+            except OSError:
+                error = "no answer"
+            with lock:
+                took.append((time.perf_counter() - start) * 1000)
+                copies.update([copy] if copy else [])
+                errors.update([error] if error else [])
+
+
+        def sender():
+            while True:
+                with lock:
+                    n = next(numbers, None)
+                if n is None:
+                    return
+                one(n)
+
+
+        def percentile(p):
+            ordered = sorted(took)
+            return round(ordered[max(0, math.ceil(p / 100 * len(ordered)) - 1)])
+
+
+        reads = database_reads()
+        began = time.perf_counter()
+        threads = [threading.Thread(target=sender) for _ in range(args.at_once)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        seconds = time.perf_counter() - began
+        print(args.requests, "requests to", args.to + PATH + "<1 to 20>,", args.at_once, "at a time")
+        print("answered by:", ", ".join(name + " " + str(count) for name, count in sorted(copies.items())) or "nobody")
+        detail = ", ".join(kind + " " + str(count) for kind, count in sorted(errors.items()))
+        print("errors: " + str(sum(errors.values())) + (" (" + detail + ")" if errors else ""))
+        print("requests a second:", round(args.requests / seconds, 1))
+        print("latency in ms: p50 " + str(percentile(50)) + ", p95 " + str(percentile(95)) + ", p99 " + str(percentile(99)))
+        after = database_reads()
+        if reads is not None and after is not None and not args.orders:
+            print("database reads:", after - reads)
+        PY
+        exec python3 worker.py
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import valkey; valkey.Valkey().call('PING')"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    labels:
+      lab.title: The worker, load.py and ctl.py

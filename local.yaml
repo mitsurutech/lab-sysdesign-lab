@@ -1,0 +1,8 @@
+# Publishes the load balancer on your own machine only (127.0.0.1), for running the lab
+# outside the platform:
+#   docker compose -f compose.yaml -f local.yaml up
+# then curl http://127.0.0.1:8080/item/3, or
+#   docker compose exec worker python3 load.py
+services:
+  lb:
+    ports: ["127.0.0.1:8080:80"]
