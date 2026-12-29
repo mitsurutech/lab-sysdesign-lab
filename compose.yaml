@@ -24,9 +24,10 @@ services:
   lb:
     image: nginx:1.27.5-alpine
     # Round robin over the two copies. resolve looks each name up again every two seconds,
-    # so a stopped copy leaves the rotation and a started one comes back. A copy that does
-    # not answer within a second is skipped, the request goes to the other, and that copy is
-    # left out for five seconds. Two worker processes are plenty for one lab.
+    # so a started copy comes back even on a new address. A stopped copy's name no longer
+    # looks up, and nginx keeps its last address. A copy that does not answer within a
+    # second is skipped, the request goes to the other, and that copy is left out for five
+    # seconds before nginx tries it again. Two worker processes are plenty for one lab.
     entrypoint:
       - sh
       - -c

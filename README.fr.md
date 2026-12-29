@@ -12,7 +12,7 @@ C'est un seul fichier `docker-compose`, `compose.yaml`, qui fonctionne de la mê
 
 Six services issus de trois images officielles (`nginx:1.27.5-alpine`, `python:3.12.15-alpine`, `valkey/valkey:8.1.10-alpine`), 352 Mo de mémoire en tout. Les points d'entrée écrivent chaque fichier à partir d'un texte fixe, avec la seule bibliothèque standard de Python ; `src/` contient les mêmes fichiers à lire, et `test/check.sh` vérifie qu'ils sont identiques.
 
-- `lb`, nginx, qui envoie les requêtes à `app1` et `app2` à tour de rôle (round robin). Il cherche de nouveau le nom de chaque copie toutes les deux secondes : une copie arrêtée sort de la rotation et une copie redémarrée y revient.
+- `lb`, nginx, qui envoie les requêtes à `app1` et `app2` à tour de rôle (round robin). Il cherche de nouveau le nom de chaque copie toutes les deux secondes : une copie redémarrée revient, même avec une nouvelle adresse. Une copie arrêtée ne sort pas de la rotation : nginx garde sa dernière adresse et l'essaie de nouveau toutes les quelques secondes, et chaque essai attend une seconde avant que la requête parte vers l'autre copie.
 - `app1` et `app2`, deux copies de `app.py`. Une copie répond à une requête à la fois, y passe 20 ms et dit quelle copie a répondu.
 - `db`, `db.py`, une base de 20 articles où chaque lecture attend 100 ms.
 - `cache`, Valkey, utilisé pour les lectures cache-aside avec une durée de vie (TTL) et comme file d'attente.
@@ -32,7 +32,7 @@ Une copie : 80 requêtes, 4 à la fois, environ 8 par seconde avec un p50 d'envi
 docker exec worker python3 load.py
 ```
 
-Deux copies derrière `lb` : `answered by: app1 40, app2 40`, environ 16 par seconde, p50 d'environ 250 ms. Après `docker stop app2` et quelques secondes, la même mesure est servie par `app1` seule, avec `errors: 0`. Avec `python3 ctl.py cache on`, les lectures dans la base passent de 80 à 20 puis à 0, et un prix modifié dans la base reste l'ancien dans le cache jusqu'à la fin du TTL. Avec `python3 ctl.py queue on`, des commandes qui prenaient environ 1 050 ms répondent en environ 45 ms, et `docker logs worker` montre les reçus qui partent.
+Deux copies derrière `lb` : `answered by: app1 40, app2 40`, environ 16 par seconde, p50 d'environ 250 ms. Après `docker stop app2` et quelques secondes, la même mesure est servie par `app1` seule, avec `errors: 0`, même si quelques requêtes attendent environ une seconde pendant que nginx essaie encore la copie arrêtée : le p99 dépasse alors une seconde. Avec `python3 ctl.py cache on`, les lectures dans la base passent de 80 à 20 puis à 0, et un prix modifié dans la base reste l'ancien dans le cache jusqu'à la fin du TTL. Avec `python3 ctl.py queue on`, des commandes qui prenaient environ 1 050 ms répondent en environ 45 ms, et `docker logs worker` montre les reçus qui partent.
 
 ## Sur la plateforme
 

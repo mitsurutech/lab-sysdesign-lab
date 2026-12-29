@@ -41,10 +41,15 @@ lines "$two" "80 requests to http://lb/item/<1 to 20>, 4 at a time" "answered by
 python3 -c "import sys; a, b = map(float, sys.argv[1:]); sys.exit(0 if b > 1.6 * a else 'two copies were not faster')" \
   "$(per_second "$one")" "$(per_second "$two")"
 
-echo "- app2 stopped: app1 answers every request, with no errors"
+echo "- app2 stopped: app1 answers every request, with no errors, and the tail passes a second"
 docker stop "$APP2" >/dev/null
 sleep 5
-lines "$(in_lab python3 load.py)" "answered by: app1 80" "errors: 0"
+stopped=$(in_lab python3 load.py)
+lines "$stopped" "answered by: app1 80" "errors: 0"
+# nginx keeps app2's last address on the internal network and tries it now and then: each try
+# waits proxy_connect_timeout (1 s) before going to app1, so p99 passes a second.
+p99=$(echo "$stopped" | sed -n 's/^latency in ms: .*, p99 \([0-9]*\)$/\1/p')
+[ "$p99" -gt 1000 ] || { echo "no request waited for the stopped copy: p99 $p99" >&2; exit 1; }
 docker start "$APP2" >/dev/null
 sleep 8
 

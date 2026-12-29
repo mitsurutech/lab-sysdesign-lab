@@ -12,7 +12,7 @@ It is one `docker-compose` file, `compose.yaml`, and it runs the same on your ow
 
 Six services from three official images (`nginx:1.27.5-alpine`, `python:3.12.15-alpine`, `valkey/valkey:8.1.10-alpine`), 352 MB of memory in all. The entrypoints write every file from fixed text, with Python's standard library alone; `src/` holds the same files to read, and `test/check.sh` checks they match.
 
-- `lb`, nginx, sharing requests between `app1` and `app2` in turn (round robin). It looks each copy's name up again every two seconds, so a stopped copy leaves the rotation and a started one comes back.
+- `lb`, nginx, sharing requests between `app1` and `app2` in turn (round robin). It looks each copy's name up again every two seconds, so a started copy comes back even on a new address. A stopped copy is not taken out: nginx keeps its last address and tries it again every few seconds, and each try waits a second before the request goes to the other copy.
 - `app1` and `app2`, two copies of `app.py`. A copy answers one request at a time, spends 20 ms on each, and says which copy answered.
 - `db`, `db.py`, a database of 20 items where every read waits 100 ms.
 - `cache`, Valkey, used for cache-aside reads with a time to live (TTL) and as the queue.
@@ -32,7 +32,7 @@ One copy: 80 requests, 4 at a time, about 8 a second with a p50 of about 500 ms,
 docker exec worker python3 load.py
 ```
 
-Two copies behind `lb`: `answered by: app1 40, app2 40`, about 16 a second, p50 about 250 ms. After `docker stop app2` and a few seconds, the same run is answered by `app1` alone with `errors: 0`. With `python3 ctl.py cache on`, database reads fall from 80 to 20 and then to 0, and a price changed in the database still reads the old price from the cache until the TTL runs out. With `python3 ctl.py queue on`, orders that took about 1,050 ms answer in about 45 ms, and `docker logs worker` shows the receipts going out.
+Two copies behind `lb`: `answered by: app1 40, app2 40`, about 16 a second, p50 about 250 ms. After `docker stop app2` and a few seconds, the same run is answered by `app1` alone with `errors: 0`, though a few requests wait about a second while nginx still tries the stopped copy, so the p99 passes a second. With `python3 ctl.py cache on`, database reads fall from 80 to 20 and then to 0, and a price changed in the database still reads the old price from the cache until the TTL runs out. With `python3 ctl.py queue on`, orders that took about 1,050 ms answer in about 45 ms, and `docker logs worker` shows the receipts going out.
 
 ## Using it on the platform
 
